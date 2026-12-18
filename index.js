@@ -1,292 +1,179 @@
-var Service, Characteristic;
-var request = require('request');
-var { createClient } = require("redis");
-var { TimeSeriesDuplicatePolicies, TimeSeriesEncoding, TimeSeriesAggregationType } = require('@redis/time-series');
+const { promisify } = require('node:util');
+const request = promisify(require('request'));
 
+const DEFAULT_POLL_MS = 60_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function requestOptions(config) {
+    const options = {
+        url: config.url,
+        method: config.http_method || 'GET',
+        timeout: 5_000,
+        rejectUnauthorized: false,
+    };
+    if (config.username || config.password) {
+        options.auth = {
+            user: config.username || '',
+            pass: config.password || '',
+            sendImmediately: config.sendimmediately || false,
+        };
+    }
+    return options;
+}
+
+function parseReading(body, includeHumidity) {
+    const data = JSON.parse(body);
+    const temperature = Number.parseFloat(data.temperature);
+    if (!Number.isFinite(temperature)) {
+        throw new Error('Invalid temperature');
+    }
+
+    if (!includeHumidity) {
+        return { temperature };
+    }
+
+    const humidity = Number.parseFloat(data.humidity);
+    if (!Number.isFinite(humidity) || humidity < 0 || humidity > 100) {
+        throw new Error('Invalid humidity');
+    }
+    return { temperature, humidity };
+}
+
+class RedisHistory {
+    constructor(config, log) {
+        const { createClient, TimeSeriesEncoding, TimeSeriesDuplicatePolicies } = require('redis');
+
+        this.key = config.redisKey;
+        this.client = createClient({
+            socket: {
+                host: config.redisServer || 'localhost',
+                port: config.redisPort || 6379,
+                reconnectStrategy: false,
+            },
+            password: config.redisAuth || undefined,
+        });
+        this.client.on('error', error => {
+            // Failed connections also reject connect(), which the caller logs.
+            if (this.client.isOpen) {
+                log('Redis error: %s', error.message);
+            }
+        });
+        this.options = {
+            RETENTION: 86_400_000,
+            ENCODING: TimeSeriesEncoding.UNCOMPRESSED,
+            ON_DUPLICATE: TimeSeriesDuplicatePolicies.BLOCK,
+        };
+    }
+
+    async save(reading) {
+        const timestamp = Date.now();
+        if (!this.client.isOpen) {
+            await this.client.connect();
+        }
+
+        // TS.ADD creates missing series. Queue both writes together for auto-pipelining.
+        await Promise.all(Object.entries(reading).map(([name, value]) =>
+            this.client.ts.add(`${this.key}_${name}`, timestamp, value, this.options)
+        ));
+    }
+
+    async close() {
+        if (this.client.isOpen) {
+            await this.client.disconnect();
+        }
+    }
+}
 
 module.exports = function (homebridge) {
-    Service = homebridge.hap.Service;
-    Characteristic = homebridge.hap.Characteristic;
-    homebridge.registerAccessory("homebridge-advanced-http-temperature-humidity", "AdvancedHttpTemperatureHumidity", AdvancedHttpTemperatureHumidity);
-}
+    const { Service, Characteristic } = homebridge.hap;
 
-function AdvancedHttpTemperatureHumidity(log, config) {
-    this.log = log;
-    this.humidityService = false;
-    this.temperatureService = false;
+    class AdvancedHttpTemperatureHumidity {
+        constructor(log, config) {
+            this.log = log;
+            this.lastReading = { temperature: 23, humidity: 50 };
+            this.requestOptions = requestOptions(config);
+            const interval = Number(config.pollInterval) * 1000;
+            this.pollIntervalMs = interval >= 1 && interval <= MAX_TIMER_MS ? interval : DEFAULT_POLL_MS;
 
-    // Set default values
-    this.temperature = 23;
-    this.humidity = 50;
+            const information = new Service.AccessoryInformation()
+                .setCharacteristic(Characteristic.Manufacturer, config.manufacturer || 'HttpTemperatureHumidity')
+                .setCharacteristic(Characteristic.Model, config.model || 'Default')
+                .setCharacteristic(Characteristic.SerialNumber, config.serial || '18981898');
 
-    // Config
-    this.url = config["url"];
-    this.http_method = config["http_method"] || "GET";
-    this.sendimmediately = config["sendimmediately"] || false;
-    this.username = config["username"] || "";
-    this.password = config["password"] || "";
-
-    this.name = config["name"];
-
-    this.manufacturer = config["manufacturer"] || "HttpTemperatureHumidity";
-    this.model = config["model"] || "Default";
-    this.serial = config["serial"] || "18981898";
-
-    this.disableHumidity = config["disableHumidity"] || false;
-
-    // add opt
-    this.pollInterval = config["pollInterval"] || 60
-
-    this.redisServer = config["redisServer"] || '';
-    this.redisPort = config["redisPort"] || 6379;
-    this.redisAuth = config["redisAuth"] || '';
-    this.redisKey = config["redisKey"] || '';
-
-    this.timeoutId = 0;
-    this.testvalue = 2;
-
-}
-
-AdvancedHttpTemperatureHumidity.prototype = {
-
-    httpRequest: function (url, body, method, username, password, sendimmediately, callback) {
-        request({
-                url: url,
-                body: body,
-                method: method,
-                rejectUnauthorized: false,
-                auth: {
-                    user: username,
-                    pass: password,
-                    sendImmediately: sendimmediately
-                }
-            },
-            function (error, response, body) {
-                callback(error, response, body)
-            })
-    },
-
-    getStateHumidity: function (callback) {
-        callback(null, this.humidity);
-    },
-
-    getState: function (callback) {
-
-        if(this.pollInterval) {
-            // this.log("poll interval : %s", this.pollInterval);
-
-            if(this.timeoutId) {
-                clearTimeout(this.timeoutId);
+            this.services = [information];
+            this.characteristics = {};
+            this.addSensor('temperature', new Service.TemperatureSensor(config.name), Characteristic.CurrentTemperature);
+            if (config.disableHumidity !== true) {
+                this.addSensor('humidity', new Service.HumiditySensor(config.name), Characteristic.CurrentRelativeHumidity);
             }
 
-            // let instance=this;
-            this.timeoutId=setTimeout(()=>{
-                // this._update(()=>{})
-                // console.log("call poll");
-                this.getState();
-            }, this.pollInterval * 1000);                    
-
-        } else {
-            // this.log("no poll interval");
+            if (config.redisKey) {
+                this.history = new RedisHistory(config, log);
+            }
+            homebridge.on('shutdown', () => this.shutdown());
         }
 
-        this.httpRequest(this.url, "", this.http_method, this.username, this.password, this.sendimmediately, function (error, response, responseBody) {
+        addSensor(name, service, type) {
+            const characteristic = service.getCharacteristic(type);
+            characteristic.on('get', callback => {
+                // Cache the promise so concurrent reads also share the first request.
+                this.cachedReading ??= this.poll();
+                this.cachedReading.then(reading => callback(null, reading[name]), callback);
+            });
+            this.characteristics[name] = characteristic;
+            this.services.push(service);
+        }
 
-            if (error) {
-                this.log('Get Temperature failed: %s, prev temp : %s', error.message, this.temperature);
-                if(callback) {
-                    callback(null, this.temperature);
+        async poll() {
+            try {
+                const { statusCode, body } = await request(this.requestOptions);
+                if (this.stopped) {
+                    return this.lastReading;
                 }
-            } else {
-                try {
-                    // this.log('Get Temperature succeeded!');
-                    var info = JSON.parse(responseBody);
+                if (statusCode < 200 || statusCode >= 300) {
+                    throw new Error(`HTTP ${statusCode}`);
+                }
 
-                    this.temperature = parseFloat(info.temperature);
-
-                    // for test
-                    // this.temperature+=this.testvalue;
-                    // if(this.testvalue===2) {
-                    //     this.testvalue=-2;
-                    // } else {
-                    //     this.testvalue=2;
-                    // }
-
-                    let logText="Temperature : "+this.temperature;
-
-                    if (this.humidityService !== false) {
-                        this.humidity = parseFloat(info.humidity)
-
-                        // this.humidityService.updateCharacteristic(Characteristic.CurrentRelativeHumidity, humidity);
-                        // this.humidity = humidity;
-                        logText+=", Humidity : "+this.humidity;
+                const reading = parseReading(body, Boolean(this.characteristics.humidity));
+                this.lastReading = reading;
+                for (const [name, value] of Object.entries(reading)) {
+                    const characteristic = this.characteristics[name];
+                    if (characteristic.value !== value) {
+                        characteristic.updateValue(value);
                     }
-
-                    if(this.redisKey) {
-                        this.saveRedis(this.temperature, this.humidity);
-                    }
-
-                    this.log("Get Temperature : %s", logText);
-
-                    if(callback) {
-                        // this.log("call callback");
-                        callback(null, this.temperature);
-                    } else {
-                        // this.log("no callback");
-                    }
-
-                    this.temperatureService.setCharacteristic(Characteristic.CurrentTemperature, this.temperature);
-                    this.humidityService.setCharacteristic(Characteristic.CurrentRelativeHumidity, this.humidity);
-
-        
-                } catch(e) {
-                    this.log(e);
                 }
-            }
-        }.bind(this));
-    },
-
-    identify: function (callback) {
-        this.log("Identify requested!");
-        callback(); // success
-    },
-
-    _update: function(callback) {
-        this.httpRequest(this.url, "", this.http_method, this.username, this.password, this.sendimmediately, function (error, response, responseBody) {
-
-            if (error) {
-                this.log('UPDATE - Get Temperature failed: %s', error.message);
-                callback();
-            } else {
-                // this.log('UPDATE - Get Temperature succeeded!');
-                if(responseBody) {
-                    try {
-                        var info = JSON.parse(responseBody);
-
-                        if(info && info.temperature) {
-                            this.temperature = parseFloat(info.temperature);
-
-                            let logText="UPDATE Temperature : "+this.temperature;
-                            if (this.humidityService !== false) {
-                                this.humidity = parseFloat(info.humidity);
-
-                                logText+=", Humidity : "+humidity;
-                            }
-
-                            this.log(logText);
-
-                            if(this.redisKey) {
-                                this.saveRedis(this.temperature, this.humidity);
-                            }
-
-                            callback();
-
-                            this.temperatureService.setCharacteristic(Characteristic.CurrentTemperature, this.temperature);
-                            this.humidityService.setCharacteristic(Characteristic.CurrentRelativeHumidity, this.humidity);
-
-                        }
-                    } catch(e) {}
-                }
-            }
-        }.bind(this));
-    },
-
-    saveRedis: async function(temperature, humidity) {
-
-        try {
-            // const client = createClient(this.redisServer, this.redisPort);
-            const client = createClient(
-                {
-                    socket: {
-                        host: this.redisServer,
-                        port: this.redisPort
-                    },
-                    password: this.redisAuth
-                }              
-            );
-
-            await client.connect();
-
-            // if(this.redisAuth) {
-            //     client.auth(this.redisAuth);
-            // }      
-
-            const currentTimestamp = Date.now();
-
-            await client.ts.add(this.redisKey+'_temperature', currentTimestamp, temperature);
-
-            if(humidity) {
-                await client.ts.add(this.redisKey+'_humidity', currentTimestamp, humidity);
+                this.history?.save(reading).catch(error => this.log('Redis write failed: %s', error.message));
+            } catch (error) {
+                this.log('Sensor update failed: %s', error.message);
             }
 
-            await client.quit();
-        } catch(e) {
-            console.error(e);
+            if (!this.stopped) {
+                this.timer = setTimeout(() => {
+                    this.cachedReading = this.poll();
+                }, this.pollIntervalMs).unref();
+            }
+            return this.lastReading;
         }
 
-    },
-
-    createRedisKey: async function() {
-
-
-        try {
-            // const client = createClient(this.redisServer, this.redisPort);
-            const client = createClient(
-                {
-                    socket: {
-                        host: this.redisServer,
-                        port: this.redisPort
-                    },
-                    password: this.redisAuth
-                }              
-            );
-
-            await client.connect();        
-            // create key
-
-            const created_temp = await client.ts.create(this.redisKey+'_temperature', {
-                RETENTION: 86400000, // 1 day in milliseconds
-                ENCODING: TimeSeriesEncoding.UNCOMPRESSED, // No compression - When not specified, the option is set to COMPRESSED
-                DUPLICATE_POLICY: TimeSeriesDuplicatePolicies.BLOCK, // No duplicates - When not specified: set to the global DUPLICATE_POLICY configuration of the database (which by default, is BLOCK).
-            });        
-            const created_humi = await client.ts.create(this.redisKey+'_humidity', {
-                RETENTION: 86400000, // 1 day in milliseconds
-                ENCODING: TimeSeriesEncoding.UNCOMPRESSED, // No compression - When not specified, the option is set to COMPRESSED
-                DUPLICATE_POLICY: TimeSeriesDuplicatePolicies.BLOCK, // No duplicates - When not specified: set to the global DUPLICATE_POLICY configuration of the database (which by default, is BLOCK).
-            }); 
-        } catch(e) {
-            
-        }         
-    },
-    getServices: function () {
-        var services = [],
-            informationService = new Service.AccessoryInformation();
-
-        informationService
-            .setCharacteristic(Characteristic.Manufacturer, this.manufacturer)
-            .setCharacteristic(Characteristic.Model, this.model)
-            .setCharacteristic(Characteristic.SerialNumber, this.serial);
-        services.push(informationService);
-
-        this.temperatureService = new Service.TemperatureSensor(this.name);
-        this.temperatureService
-            .getCharacteristic(Characteristic.CurrentTemperature)
-            .on('get', this.getState.bind(this));
-        services.push(this.temperatureService);
-
-        if (this.disableHumidity !== true) {
-            this.humidityService = new Service.HumiditySensor(this.name);
-            this.humidityService
-                .getCharacteristic(Characteristic.CurrentRelativeHumidity)
-                .setProps({minValue: 0, maxValue: 100})
-                .on('get', this.getStateHumidity.bind(this));
-            services.push(this.humidityService);
-        }
-        
-        if(this.redisKey) {
-            this.createRedisKey();
+        shutdown() {
+            this.stopped = true;
+            clearTimeout(this.timer);
+            this.history?.close().catch(error => this.log('Redis disconnect failed: %s', error.message));
         }
 
-        return services;
+        identify(callback) {
+            this.log('Identify requested!');
+            callback();
+        }
+
+        getServices() {
+            return this.services;
+        }
     }
+
+    homebridge.registerAccessory(
+        'homebridge-advanced-http-temperature-humidity',
+        'AdvancedHttpTemperatureHumidity',
+        AdvancedHttpTemperatureHumidity
+    );
 };
